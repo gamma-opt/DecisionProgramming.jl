@@ -2,7 +2,7 @@ using Test, Logging, Random, JuMP
 using DecisionProgramming
 
 
-function influence_diagram(diff_sign_utils::Bool, single_value_node::Bool)
+function influence_diagram(diff_sign_utils::Bool, single_value_node::Bool; positive_path_utility::Bool=true)
     diagram = InfluenceDiagram()
     #Creating an experimental influence diagram with nodes having varying amounts of states and nodes in their information sets
     add_node!(diagram, ChanceNode("H1", [], ["1", "2"]))
@@ -50,7 +50,7 @@ function influence_diagram(diff_sign_utils::Bool, single_value_node::Bool)
         add_utilities!(diagram, "C2", [0.0, 0.0])
     end
 
-    generate_diagram!(diagram, positive_path_utility = true)
+    generate_diagram!(diagram, positive_path_utility = positive_path_utility)
 
     return diagram
 end
@@ -76,7 +76,11 @@ function test_decision_model_dp(diagram, probability_scale_factor, probability_c
     lazy_probability_cut(model, diagram, x_s)
 
     @info "Testing expected_value (DP)"
-    if (minimum.(diagram.U.Y)[1]*maximum.(diagram.U.Y)[1] < 0.0) && isnothing(constraint_by_name(model, "probability_cut"))
+    min_path_utility = sum(minimum.(diagram.U.Y)) + diagram.translation
+    max_path_utility = sum(maximum.(diagram.U.Y)) + diagram.translation
+    diff_sign_utilities = min_path_utility * max_path_utility < 0.0
+
+    if isnothing(constraint_by_name(model, "probability_cut")) && diff_sign_utilities
         @test_throws DomainError EV = expected_value(model, diagram, x_s)
     else
         EV = expected_value(model, diagram, x_s)
@@ -94,6 +98,62 @@ function test_decision_model_dp(diagram, probability_scale_factor, probability_c
     end
 
     @test true
+end
+
+function test_decision_model_rdp(
+    diagram,
+    probability_scale_factor,
+    probability_cut,
+    names
+)
+    @info "Testing observation set (RDP)"
+    DecisionProgramming.generate_observation_set!(diagram)
+
+    model = Model()
+
+    @info "Testing DecisionVariables (RDP)"
+    z = DecisionVariables(model, diagram)
+
+    @info "Testing ObservableSegmentCompatibilityVariables"
+    if probability_scale_factor > 0
+        y_s_o = DecisionProgramming.ObservableSegmentCompatibilityVariables(
+            model, diagram, z;
+            names=names,
+            probability_cut=probability_cut,
+            probability_scale_factor=probability_scale_factor
+        )
+    else
+        @test_throws DomainError DecisionProgramming.ObservableSegmentCompatibilityVariables(
+            model, diagram, z;
+            names=names,
+            probability_cut=probability_cut,
+            probability_scale_factor=probability_scale_factor
+        )
+    end
+
+    # Create a valid model to test expected_value independently.
+    model = Model()
+    z = DecisionVariables(model, diagram)
+
+    y_s_o = DecisionProgramming.ObservableSegmentCompatibilityVariables(
+        model, diagram, z;
+        names=names,
+        probability_cut=probability_cut,
+        probability_scale_factor=1.0
+    )
+
+    @info "Testing expected_value (RDP)"
+    min_path_utility = sum(minimum.(diagram.U.Y)) + diagram.translation
+    max_path_utility = sum(maximum.(diagram.U.Y)) + diagram.translation
+
+    diff_sign_utilities = min_path_utility * max_path_utility < 0.0
+
+    if isnothing(constraint_by_name(model, "probability_cut")) && diff_sign_utilities
+        @test_throws DomainError expected_value(model, diagram, y_s_o)
+    else
+        EV = expected_value(model, diagram, y_s_o)
+        @test EV isa JuMP.AffExpr
+    end
 end
 
 function test_decision_model_rjt(diagram, names)
@@ -119,7 +179,7 @@ function test_decision_model_rjt(diagram, names)
 end
 
 function test_decision_model_function(diagram, names, model_type, probability_cut)
-    if model_type!="DP" && model_type!="RJT"
+    if model_type ∉ ("DP", "RJT", "RDP")
         @test_throws ErrorException model, z, variables = generate_model(diagram, names=names, model_type=model_type, probability_cut=probability_cut)
     else
         model, z, variables = generate_model(diagram, names=names, model_type=model_type, probability_cut=probability_cut)
@@ -167,15 +227,38 @@ end
 
 @info "Testing model construction"
 rng = MersenneTwister(4)
-for (probability_scale_factor, probability_cut, diff_sign_utils, names) in [
-        (1.0, true, false, true),
-        (-1.0, true, true, false),
-        (100.0, true, false, false),
-        (-1.0, false, false, false),
-        (10.0, false, true, false)
+for (probability_scale_factor, probability_cut, diff_sign_utils, names, positive_path_utility) in [
+        (1.0, true, false, true, false),
+        (1.0, true, false, true, true),
+        (-1.0, true, true, false, false),
+        (-1.0, true, true, false, true),
+        (100.0, true, false, false, false),
+        (100.0, true, false, false, true),
+        (-1.0, false, false, false, false),
+        (-1.0, false, false, false, true),
+        (10.0, false, true, false, false),
+        (10.0, false, true, false, true)
     ]
-    diagram = influence_diagram(diff_sign_utils, false)
-    test_decision_model_dp(diagram, probability_scale_factor, probability_cut, names)
+
+    diagram = influence_diagram(
+        diff_sign_utils,
+        false;
+        positive_path_utility=positive_path_utility
+    )
+
+    test_decision_model_dp(
+        diagram,
+        probability_scale_factor,
+        probability_cut,
+        names
+    )
+    test_decision_model_rdp(
+        diagram,
+        probability_scale_factor,
+        probability_cut,
+        names
+    )
+
     test_analysis_and_printing(diagram)
 end
 
@@ -193,6 +276,10 @@ for (names, model_type, probability_cut) in [
     (false, "RJT", false),
     (false, "DP", false),
     (false, "DP", true),
+    (false, "RDP", false),
+    (false, "RDP", true),
+    (true, "RDP", false),
+    (true, "RDP", true),
     (true, "Torillatavataan", false)
 ]
     diagram = influence_diagram(false, false)
